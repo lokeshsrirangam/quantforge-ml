@@ -1,0 +1,41 @@
+{
+    "model_name": "XGBoost Pairs Trading Model",
+    "features": [
+        "z_score",
+        "absolute_z_score",
+        "z_score_change_1d",
+        "spread_volatility",
+        "spread_change_1d",
+        "asset_a_return_1d",
+        "asset_b_return_1d",
+        "asset_a_return_5d",
+        "asset_b_return_5d",
+        "pair_return_5d",
+        "position"
+    ],
+    "target": "good_trade",
+    "confidence_threshold": 0.6,
+    "dataset_examples": 366,
+    "dataset_start_date": "2020-02-27",
+    "dataset_end_date": "2024-12-23",
+    "validation": {
+        "method": "TimeSeriesSplit",
+        "n_splits": 3,
+        "gap": 5,
+        "mean_accuracy": 0.5128205128205129,
+        "mean_roc_auc": 0.5053109875367748,
+        "overall_accuracy": 0.5128205128205128,
+        "overall_roc_auc": 0.5015581345368579
+    },
+    "xgboost_parameters": {
+        "objective": "binary:logistic",
+        "eval_metric": "logloss",
+        "n_estimators": 100,
+        "max_depth": 3,
+        "learning_rate": 0.05,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "random_state": 42,
+        "tree_method": "hist"
+    }
+}

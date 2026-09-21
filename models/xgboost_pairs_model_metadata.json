@@ -1,0 +1,21 @@
+{
+  "model_name": "XGBoost pairs-trading classifier",
+  "features": [
+    "z_score",
+    "absolute_z_score",
+    "z_score_change_1d",
+    "spread_volatility",
+    "spread_change_1d",
+    "asset_a_return_1d",
+    "asset_b_return_1d",
+    "asset_a_return_5d",
+    "asset_b_return_5d",
+    "pair_return_5d",
+    "position"
+  ],
+  "confidence_threshold": 0.6,
+  "training_start_date": "2020-02-28",
+  "training_end_date": "2024-01-12",
+  "exam_start_date": "2024-01-16",
+  "exam_end_date": "2024-12-23"
+}

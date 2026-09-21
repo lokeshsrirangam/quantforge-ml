@@ -17,6 +17,11 @@ def test_signal_is_delayed_by_one_bar() -> None:
 
 def test_backtest_charges_cost_when_position_changes() -> None:
     signals = pd.DataFrame({"asset_a": [100, 100], "asset_b": [100, 100], "target_position": [0.0, 1.0]})
-    results = run_pairs_backtest(signals, fee_bps=10)
+    results = run_pairs_backtest(
+    signals,
+    fee_bps=10,
+    slippage_bps=0,
+    half_spread_bps=0,
+)
     assert results["cost"].iloc[1] == pytest.approx(0.001)
     assert results["equity"].iloc[1] == pytest.approx(0.999)

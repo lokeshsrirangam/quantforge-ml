@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import math
+import os
 
 import numpy as np
 from fastapi import FastAPI
@@ -139,11 +140,15 @@ app.add_middleware(
     CORSMiddleware,
 
     allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
+        origin.strip().rstrip("/")
+        for origin in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
     ],
 
-    allow_credentials=True,
+    allow_credentials=False,
 
     allow_methods=["*"],
 
@@ -197,6 +202,16 @@ class BacktestRequest(BaseModel):
     slippage_bps: float = 0.0
 
     half_spread_bps: float = 0.0
+
+
+class PairBacktestRequest(BacktestRequest):
+
+    pair: str
+
+
+class MultiPairBacktestRequest(BaseModel):
+
+    pairs: list[PairBacktestRequest]
 
 
 # ============================================================
@@ -689,4 +704,56 @@ def backtest(request: BacktestRequest):
 
         "equity_curve":
             equity_curve.tolist()
+    }
+
+
+@app.post("/multi-pair-backtest")
+def multi_pair_backtest(request: MultiPairBacktestRequest):
+
+    if not request.pairs:
+        return {"status": "error", "message": "At least one pair is required."}
+
+    if len(request.pairs) > 25:
+        return {"status": "error", "message": "At most 25 pairs are allowed per request."}
+
+    pair_results = []
+    pair_returns = []
+
+    for pair_request in request.pairs:
+        payload = pair_request.model_dump(exclude={"pair"})
+        result = backtest(BacktestRequest(**payload))
+        if result["status"] != "success":
+            return {"status": "error", "pair": pair_request.pair, "message": result["message"]}
+
+        equity = np.asarray(result["equity_curve"], dtype=float)
+        returns = np.diff(np.concatenate(([1.0], equity)))
+        pair_returns.append(returns)
+        pair_results.append({"pair": pair_request.pair, **result})
+
+    if len({len(values) for values in pair_returns}) != 1:
+        return {"status": "error", "message": "All pairs must have the same number of periods."}
+
+    portfolio_returns = np.mean(np.stack(pair_returns), axis=0)
+    portfolio_equity = np.cumprod(1.0 + portfolio_returns)
+    drawdowns = portfolio_equity / np.maximum.accumulate(portfolio_equity) - 1.0
+    return_std = float(np.std(portfolio_returns))
+    sharpe_ratio = (
+        float(np.mean(portfolio_returns)) / return_std * np.sqrt(252)
+        if return_std > 0
+        else 0.0
+    )
+
+    return {
+        "status": "success",
+        "pair_count": len(pair_results),
+        "weighting": "equal_weight",
+        "metrics": {
+            "total_return": float(portfolio_equity[-1] - 1.0),
+            "total_return_percent": float((portfolio_equity[-1] - 1.0) * 100),
+            "sharpe_ratio": sharpe_ratio,
+            "maximum_drawdown": float(drawdowns.min()),
+            "maximum_drawdown_percent": float(drawdowns.min() * 100),
+        },
+        "equity_curve": portfolio_equity.tolist(),
+        "pairs": pair_results,
     }

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from quantforge.data.validation import validate_price_panel
+
 
 @dataclass(frozen=True)
 class PairsTradingConfig:
@@ -150,27 +152,7 @@ def create_pairs_signals(
     Signals are shifted by one bar to prevent look-ahead bias.
     """
 
-    required = {
-        "asset_a",
-        "asset_b",
-    }
-
-    if not required.issubset(prices.columns):
-        raise ValueError(
-            "prices must contain asset_a and asset_b columns"
-        )
-
-    if (
-        prices[["asset_a", "asset_b"]] <= 0
-    ).any().any():
-        raise ValueError(
-            "prices must be positive"
-        )
-
-    result = (
-        prices.copy()
-        .sort_index()
-    )
+    result = validate_price_panel(prices)
 
     # =========================================================
     # 1. Log prices

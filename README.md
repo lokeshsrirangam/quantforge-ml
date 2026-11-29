@@ -1,40 +1,75 @@
-# QuantForge ML
+# QuantForge — Systematic Trading Research Platform
 
-QuantForge ML is a research-grade learning project for developing, testing, and evaluating market-neutral trading strategies. This first phase implements a transparent pairs-trading baseline before any machine-learning model is introduced.
+QuantForge is a portfolio project for **quantitative research**, not a broker-connected trading system. It combines a daily-bar pairs strategy, chronological walk-forward evaluation, portfolio risk metrics, a research API/dashboard, and a small Level-1 quote execution simulator.
 
-## What Phase 1 does
+## What it does
 
-- Aligns two historical price series.
-- Builds a hedge-adjusted log-price spread.
-- Generates mean-reversion signals from the spread z-score.
-- Simulates long/short positions, transaction costs, and portfolio equity.
-- Reports total return, annualized Sharpe ratio, maximum drawdown, and turnover.
+- Validates historical two-asset price panels before strategy calculations.
+- Builds rolling hedge ratios, spreads, z-scores, and delayed pairs positions.
+- Backtests long/short positions with explicit fees, spread, slippage, turnover, and equity drawdown.
+- Selects candidate pairs on training windows and reports results on later out-of-sample windows.
+- Reports total return, CAGR, Sharpe, Sortino, Calmar, max drawdown, volatility, profit factor, win rate, and turnover.
+- Serves model-assisted signal review, backtest summaries, and a Level-1 market-order replay endpoint through FastAPI.
+- Provides a React dashboard for exploring those research results.
 
-The included demo uses synthetic, correlated prices only to confirm the system works end-to-end. Replace this with properly licensed historical data before making research claims.
+## Important scope
 
-## Setup
+The included historical prices are **daily bars**. The statistical-arbitrage backtest is therefore not an HFT backtest. The execution simulator consumes timestamped best-bid/best-ask snapshots and models a configured order latency, quote staleness limit, displayed top-level size, and fee. It does not model order-book depth, queue position, cancellations, market impact, hidden liquidity, exchange matching behavior, or real network latency. Its synthetic browser example is only a software demonstration.
+
+For HFT research, supply licensed event-level data with exchange and receive timestamps, sequence numbers, venue identifiers, and documented book reconstruction. Calibrate fees, latency distributions, and fill assumptions against the venue. The included daily bars and yfinance downloader cannot support those claims.
+
+## Quick start in VS Code (macOS)
+
+1. Open the project folder in VS Code.
+2. In the integrated terminal, install the Python and JavaScript dependencies:
+
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -e '.[all]'
+   cd frontend && npm install && cd ..
+   ```
+
+3. Press **Cmd+Shift+P**, select **Tasks: Run Task**, and run **QuantForge: Run app**.
+4. Open the dashboard URL printed in the Vite terminal, usually `http://127.0.0.1:5173`. FastAPI docs are at `http://127.0.0.1:8000/docs`.
+
+You can run the walk-forward analysis separately with:
 
 ```bash
-cd /Users/lokeshsrirangam/Documents/Codex/2026-09-13/res/outputs/quantforge-ml
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e '.[dev]'
-python scripts/run_demo.py
-pytest
+quantforge-walk-forward
 ```
 
-## Data contract
+## Level-1 execution simulation
 
-Use a CSV with `date`, `asset_a`, and `asset_b` columns. Prices must be positive and each row must represent one completed bar. The next phase will add a data downloader, quality checks, walk-forward validation, and a database-backed research history.
+The Python interface is `quantforge.execution.market_simulator`. The API route `POST /execution/simulate-market-order` accepts an order, timestamped quote snapshots, latency, fee basis points, and a maximum quote age. Quotes must be chronological. A fill uses the best ask for buys or best bid for sells and cannot exceed displayed size.
 
-## Project milestones
+The dashboard's execution page submits a synthetic quote example, clearly labeled as synthetic. Use the endpoint with historical quote data for research experiments; record the data and assumptions with the result.
 
-1. **Current:** baseline pairs strategy and fee-aware backtest.
-2. Historical-data ingestion and data validation.
-3. Walk-forward research and parameter selection.
-4. ML trade-quality filter with time-safe training data.
-5. Execution simulation, API, dashboard, tests, and deployment.
+## Research workflow
 
-## Important research rule
+1. Define the hypothesis, universe, data source, bar frequency, timezone, and adjustment policy.
+2. Validate the input data and preserve its provenance and license.
+3. Fit/choose parameters using only the training window.
+4. Evaluate on chronological windows that were not used for selection.
+5. Include transaction, financing, borrow, spread, and execution costs that match the instruments and venue.
+6. Save the data identity, parameters, code revision, validation windows, and metrics before quoting results.
 
-Never select parameters using the same time period on which you report final performance. Keep an untouched out-of-sample period for the final evaluation.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/RESEARCH_PROTOCOL.md](docs/RESEARCH_PROTOCOL.md), and [docs/RESUME_PROJECT.md](docs/RESUME_PROJECT.md).
+
+## Project structure
+
+- `src/quantforge/data`: market-data contracts and input validation.
+- `src/quantforge/strategies`: daily-bar strategy signals.
+- `src/quantforge/backtest`: portfolio return and cost simulation.
+- `src/quantforge/research`: walk-forward multi-pair workflow.
+- `src/quantforge/analytics`: risk and performance metrics.
+- `src/quantforge/execution`: Level-1 market-order simulation.
+- `src/quantforge/api`: FastAPI research endpoints.
+- `frontend`: React research dashboard.
+- `scripts`: data and experiment utilities.
+- `data`: local historical files and derived research outputs.
+- `models`: persisted model artifacts and metadata.
+
+## Resume use
+
+A concise, evidence-based project summary and suggested bullets are in [docs/RESUME_PROJECT.md](docs/RESUME_PROJECT.md). Reproduce any claimed performance figures before adding them to a resume; do not describe the current daily-bar application as production HFT.

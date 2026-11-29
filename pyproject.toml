@@ -3,22 +3,25 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "quantforge-ml"
-version = "0.1.0"
-description = "Market-neutral trading research and backtesting platform"
+name = "quantforge-research"
+version = "0.2.0"
+description = "Reproducible systematic trading research and execution simulation"
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.26",
   "pandas>=2.1",
   "matplotlib>=3.8",
-  "yfinance>=1.0",
-  "scikit-learn>=1.5",
-  "xgboost>=2.1",
-  "fastapi[standard]>=0.115",
 ]
 
 [project.optional-dependencies]
+server = ["fastapi[standard]>=0.115", "xgboost>=2.1"]
+ml = ["scikit-learn>=1.5", "xgboost>=2.1"]
+data = ["yfinance>=1.0"]
 dev = ["pytest>=8.0"]
+all = ["fastapi[standard]>=0.115", "scikit-learn>=1.5", "xgboost>=2.1", "yfinance>=1.0", "pytest>=8.0"]
+
+[project.scripts]
+quantforge-walk-forward = "quantforge.research.multi_pair:main"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

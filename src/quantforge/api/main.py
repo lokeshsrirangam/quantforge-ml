@@ -2,13 +2,27 @@ from pathlib import Path
 import json
 import math
 import os
+from dataclasses import asdict
+from typing import Literal
 
 import numpy as np
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from xgboost import XGBClassifier
 
+from quantforge.execution.market_simulator import (
+    MarketOrder,
+    Side,
+    TopOfBook,
+    simulate_market_order,
+)
+from quantforge.research.multi_pair import (
+    load_pairs,
+    calculate_features,
+    select_pairs,
+    run_portfolio,
+)
 
 # ============================================================
 # PROJECT PATHS
@@ -126,9 +140,9 @@ else:
 # ============================================================
 
 app = FastAPI(
-    title="QuantForge ML API",
-    description="ML-powered pairs-trading research API",
-    version="0.2.0"
+    title="QuantForge Research API",
+    description="Local systematic research, backtest, and Level-1 execution simulation API",
+    version="0.3.0"
 )
 
 
@@ -143,7 +157,7 @@ app.add_middleware(
         origin.strip().rstrip("/")
         for origin in os.getenv(
             "CORS_ORIGINS",
-            "http://localhost:5173,http://127.0.0.1:5173"
+            "http://localhost:5173,http://127.0.0.1:5173,https://quantforge-ml.vercel.app"
         ).split(",")
         if origin.strip()
     ],
@@ -161,6 +175,8 @@ app.add_middleware(
 # ============================================================
 
 class TradeFeatures(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     z_score: float
 
@@ -190,6 +206,8 @@ class TradeFeatures(BaseModel):
 # ============================================================
 
 class BacktestRequest(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_a_returns: list[float]
 
@@ -222,7 +240,7 @@ class MultiPairBacktestRequest(BaseModel):
 def home():
 
     return {
-        "message": "Welcome to QuantForge ML API",
+        "message": "Welcome to QuantForge Research API",
         "status": "running"
     }
 
@@ -268,6 +286,12 @@ def model_info():
 
         "model_loaded":
             model is not None,
+
+        "data_frequency":
+            "daily bars",
+
+        "research_only":
+            True,
 
         "model_file":
             str(MODEL_FILE),
@@ -706,54 +730,327 @@ def backtest(request: BacktestRequest):
             equity_curve.tolist()
     }
 
+# ============================================================
+# FINAL MULTI-PAIR WALK-FORWARD BACKTEST
+# ============================================================
 
 @app.post("/multi-pair-backtest")
-def multi_pair_backtest(request: MultiPairBacktestRequest):
+def multi_pair_backtest():
 
-    if not request.pairs:
-        return {"status": "error", "message": "At least one pair is required."}
+    try:
+        # --------------------------------------------------------
+        # Load all 10 pairs
+        # --------------------------------------------------------
 
-    if len(request.pairs) > 25:
-        return {"status": "error", "message": "At most 25 pairs are allowed per request."}
+        pairs = load_pairs()
 
-    pair_results = []
-    pair_returns = []
+        # --------------------------------------------------------
+        # Calculate strategy features
+        # --------------------------------------------------------
 
-    for pair_request in request.pairs:
-        payload = pair_request.model_dump(exclude={"pair"})
-        result = backtest(BacktestRequest(**payload))
-        if result["status"] != "success":
-            return {"status": "error", "pair": pair_request.pair, "message": result["message"]}
+        prepared = {}
 
-        equity = np.asarray(result["equity_curve"], dtype=float)
-        returns = np.diff(np.concatenate(([1.0], equity)))
-        pair_returns.append(returns)
-        pair_results.append({"pair": pair_request.pair, **result})
+        for name, df in pairs.items():
+            prepared[name] = calculate_features(df)
 
-    if len({len(values) for values in pair_returns}) != 1:
-        return {"status": "error", "message": "All pairs must have the same number of periods."}
+        # --------------------------------------------------------
+        # 2023:
+        # Train 2020-2022
+        # Test 2023
+        # --------------------------------------------------------
 
-    portfolio_returns = np.mean(np.stack(pair_returns), axis=0)
-    portfolio_equity = np.cumprod(1.0 + portfolio_returns)
-    drawdowns = portfolio_equity / np.maximum.accumulate(portfolio_equity) - 1.0
-    return_std = float(np.std(portfolio_returns))
-    sharpe_ratio = (
-        float(np.mean(portfolio_returns)) / return_std * np.sqrt(252)
-        if return_std > 0
-        else 0.0
-    )
+        selected_2023 = select_pairs(
+            prepared,
+            "2020-01-01",
+            "2022-12-31",
+        )
 
-    return {
-        "status": "success",
-        "pair_count": len(pair_results),
-        "weighting": "equal_weight",
-        "metrics": {
-            "total_return": float(portfolio_equity[-1] - 1.0),
-            "total_return_percent": float((portfolio_equity[-1] - 1.0) * 100),
-            "sharpe_ratio": sharpe_ratio,
-            "maximum_drawdown": float(drawdowns.min()),
-            "maximum_drawdown_percent": float(drawdowns.min() * 100),
-        },
-        "equity_curve": portfolio_equity.tolist(),
-        "pairs": pair_results,
-    }
+        result_2023 = run_portfolio(
+            prepared,
+            selected_2023,
+            "2023-01-01",
+            "2023-12-31",
+        )
+
+        # --------------------------------------------------------
+        # 2024:
+        # Train 2020-2023
+        # Test 2024
+        # --------------------------------------------------------
+
+        selected_2024 = select_pairs(
+            prepared,
+            "2020-01-01",
+            "2023-12-31",
+        )
+
+        result_2024 = run_portfolio(
+            prepared,
+            selected_2024,
+            "2024-01-01",
+            "2024-12-31",
+        )
+
+        if result_2023 is None or result_2024 is None:
+            return {
+                "status": "error",
+                "message": "Walk-forward backtest could not be completed.",
+            }
+
+        # --------------------------------------------------------
+        # Combine unseen test periods
+        # --------------------------------------------------------
+
+        combined = np.concatenate(
+            [
+                result_2023["net"].to_numpy(),
+                result_2024["net"].to_numpy(),
+            ]
+        )
+
+        equity = np.cumprod(
+            1.0 + combined
+        )
+
+        total_return = (
+            equity[-1] - 1.0
+        )
+
+        years = len(combined) / 252.0
+
+        cagr = (
+            (1.0 + total_return)
+            ** (1.0 / years)
+            - 1.0
+        )
+
+        volatility = np.std(combined)
+
+        sharpe = (
+            np.sqrt(252.0)
+            * np.mean(combined)
+            / volatility
+            if volatility > 0
+            else 0.0
+        )
+
+        running_max = np.maximum.accumulate(
+            equity
+        )
+
+        drawdown = (
+            equity / running_max
+        ) - 1.0
+
+        max_drawdown = float(
+            drawdown.min()
+        )
+
+        gains = combined[
+            combined > 0
+        ].sum()
+
+        losses = -combined[
+            combined < 0
+        ].sum()
+
+        profit_factor = (
+            gains / losses
+            if losses > 0
+            else 0.0
+        )
+
+        positive_years = sum(
+            value > 0
+            for value in [
+                result_2023["return"],
+                result_2024["return"],
+            ]
+        )
+
+        return {
+            "status": "success",
+
+            "strategy": (
+                "Walk-Forward Multi-Pair "
+                "Statistical Arbitrage"
+            ),
+
+            "metrics": {
+                "total_return": float(
+                    total_return
+                ),
+
+                "total_return_percent": float(
+                    total_return * 100
+                ),
+
+                "cagr_percent": float(
+                    cagr * 100
+                ),
+
+                "sharpe_ratio": float(
+                    sharpe
+                ),
+
+                "maximum_drawdown": float(
+                    max_drawdown
+                ),
+
+                "maximum_drawdown_percent": float(
+                    max_drawdown * 100
+                ),
+
+                "profit_factor": float(
+                    profit_factor
+                ),
+
+                "number_of_trades": int(
+                    result_2023["trades"]
+                    + result_2024["trades"]
+                ),
+
+                "positive_oos_years": int(
+                    positive_years
+                ),
+
+                "oos_years": 2,
+
+                "cost_bps": 8.0,
+            },
+
+            "oos_2023": {
+                "return": float(result_2023["return"] * 100),
+                "cagr": float(result_2023["cagr"] * 100),
+                "sharpe": float(result_2023["sharpe"]),
+                "max_drawdown": float(result_2023["max_dd"] * 100),
+                "profit_factor": float(result_2023["profit_factor"]),
+                "trades": int(result_2023["trades"]),
+                "selected_pairs": selected_2023["pair"].tolist(),
+            },
+            "oos_2024": {
+                "return": float(result_2024["return"] * 100),
+                "cagr": float(result_2024["cagr"] * 100),
+                "sharpe": float(result_2024["sharpe"]),
+                "max_drawdown": float(result_2024["max_dd"] * 100),
+                "profit_factor": float(result_2024["profit_factor"]),
+                "trades": int(result_2024["trades"]),
+                "selected_pairs": selected_2024["pair"].tolist(),
+            },
+            "oos": {
+                "2023": {
+                    "return_percent": float(
+                        result_2023["return"] * 100
+                    ),
+                    "cagr_percent": float(
+                        result_2023["cagr"] * 100
+                    ),
+                    "sharpe": float(
+                        result_2023["sharpe"]
+                    ),
+                    "max_drawdown_percent": float(
+                        result_2023["max_dd"] * 100
+                    ),
+                    "profit_factor": float(
+                        result_2023["profit_factor"]
+                    ),
+                    "trades": int(
+                        result_2023["trades"]
+                    ),
+                    "selected_pairs": (
+                        selected_2023["pair"].tolist()
+                    ),
+                },
+
+                "2024": {
+                    "return_percent": float(
+                        result_2024["return"] * 100
+                    ),
+                    "cagr_percent": float(
+                        result_2024["cagr"] * 100
+                    ),
+                    "sharpe": float(
+                        result_2024["sharpe"]
+                    ),
+                    "max_drawdown_percent": float(
+                        result_2024["max_dd"] * 100
+                    ),
+                    "profit_factor": float(
+                        result_2024["profit_factor"]
+                    ),
+                    "trades": int(
+                        result_2024["trades"]
+                    ),
+                    "selected_pairs": (
+                        selected_2024["pair"].tolist()
+                    ),
+                },
+            },
+
+            "equity_curve": equity.tolist(),
+        }
+
+    except Exception as error:
+
+        return {
+            "status": "error",
+            "message": str(error),
+        }
+
+class ExecutionQuoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    timestamp_ns: int = Field(ge=0)
+    bid_price: float = Field(gt=0)
+    ask_price: float = Field(gt=0)
+    bid_size: float = Field(ge=0)
+    ask_size: float = Field(ge=0)
+
+
+class ExecutionSimulationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    symbol: str = Field(min_length=1, max_length=32)
+    side: Literal["buy", "sell"]
+    quantity: float = Field(gt=0)
+    submitted_ns: int = Field(ge=0)
+    latency_ns: int = Field(default=0, ge=0)
+    fee_bps: float = Field(default=0.0, ge=0)
+    max_quote_age_ns: int = Field(default=1_000_000, ge=0)
+    quotes: list[ExecutionQuoteRequest] = Field(min_length=1, max_length=50_000)
+
+
+@app.post("/execution/simulate-market-order")
+def simulate_market_order_endpoint(request: ExecutionSimulationRequest):
+    """Replay one marketable order against timestamped L1 quote snapshots."""
+    try:
+        order = MarketOrder(
+            symbol=request.symbol,
+            side=Side(request.side),
+            quantity=request.quantity,
+            submitted_ns=request.submitted_ns,
+        )
+        quotes = [
+            TopOfBook(
+                symbol=request.symbol,
+                timestamp_ns=quote.timestamp_ns,
+                bid_price=quote.bid_price,
+                ask_price=quote.ask_price,
+                bid_size=quote.bid_size,
+                ask_size=quote.ask_size,
+            )
+            for quote in request.quotes
+        ]
+        fill = simulate_market_order(
+            order,
+            quotes,
+            latency_ns=request.latency_ns,
+            fee_bps=request.fee_bps,
+            max_quote_age_ns=request.max_quote_age_ns,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    payload = asdict(fill)
+    payload["side"] = fill.side.value
+    return payload

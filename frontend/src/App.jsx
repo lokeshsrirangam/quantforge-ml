@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import "./App.css";
 
 const API_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const views = ["Overview", "Signal lab", "Execution research"];
 
-const initialValues = {
+const initialFeatures = {
   z_score: -2.1,
   absolute_z_score: 2.1,
   z_score_change_1d: -0.2,
@@ -17,788 +18,246 @@ const initialValues = {
   position: 0,
 };
 
+const sampleQuotes = [
+  { timestamp_ns: 1_000_000, bid_price: 99.99, ask_price: 100.01, bid_size: 20, ask_size: 12 },
+  { timestamp_ns: 2_000_000, bid_price: 100.0, ask_price: 100.02, bid_size: 18, ask_size: 9 },
+];
+
+function displayNumber(value, digits = 2) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(digits) : "—";
+}
+
+function MetricCard({ label, value, detail, tone = "neutral" }) {
+  return (
+    <article className={`metric-card ${tone}`}>
+      <div className="metric-label">{label}</div>
+      <div className="metric-value">{value}</div>
+      {detail && <div className="metric-detail">{detail}</div>}
+    </article>
+  );
+}
+
+function EquityChart({ values }) {
+  const points = useMemo(() => {
+    if (!values?.length) return "";
+    const width = 760;
+    const height = 230;
+    const inset = { top: 16, right: 12, bottom: 18, left: 12 };
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    return values.map((value, index) => {
+      const x = inset.left + (index / Math.max(values.length - 1, 1)) * (width - inset.left - inset.right);
+      const y = inset.top + (1 - (value - min) / span) * (height - inset.top - inset.bottom);
+      return `${x},${y}`;
+    }).join(" ");
+  }, [values]);
+
+  if (!values?.length) {
+    return <div className="chart-empty"><span className="empty-mark">↗</span><span>Run the walk-forward study to render its out-of-sample equity curve.</span></div>;
+  }
+
+  return (
+    <div className="chart-wrap">
+      <svg className="equity-chart" viewBox="0 0 760 230" role="img" aria-label="Out-of-sample equity curve">
+        <defs>
+          <linearGradient id="equity-fill" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stopColor="#65e6c2" stopOpacity="0.25" />
+            <stop offset="100%" stopColor="#65e6c2" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        {[52, 106, 160, 214].map((y) => <line key={y} x1="0" x2="760" y1={y} y2={y} className="chart-grid" />)}
+        <polygon points={`12,214 ${points} 748,214`} fill="url(#equity-fill)" />
+        <polyline points={points} className="chart-line" />
+      </svg>
+      <div className="chart-axis"><span>OOS start</span><span>OOS end</span></div>
+    </div>
+  );
+}
+
 function App() {
-  const [values, setValues] = useState(initialValues);
-
-  const [result, setResult] = useState(null);
-
+  const [view, setView] = useState("Overview");
+  const [apiState, setApiState] = useState("checking");
+  const [modelLoaded, setModelLoaded] = useState(false);
+  const [features, setFeatures] = useState(initialFeatures);
+  const [prediction, setPrediction] = useState(null);
   const [backtest, setBacktest] = useState(null);
+  const [predictionLoading, setPredictionLoading] = useState(false);
+  const [backtestLoading, setBacktestLoading] = useState(false);
+  const [order, setOrder] = useState({ side: "buy", quantity: 5, latency_ns: 400_000, fee_bps: 1 });
+  const [fill, setFill] = useState(null);
+  const [executionLoading, setExecutionLoading] = useState(false);
+  const [executionError, setExecutionError] = useState("");
 
-  const [loading, setLoading] = useState(false);
-
-  const [backtestLoading, setBacktestLoading] =
-    useState(false);
-
-
-  // ==========================================================
-  // CHANGE INPUT
-  // ==========================================================
-
-  const changeValue = (event) => {
-    const { name, value } = event.target;
-
-    const numericValue = Number(value);
-
-    setValues((previous) => {
-      const updated = {
-        ...previous,
-        [name]: numericValue,
-      };
-
-      if (name === "z_score") {
-        updated.absolute_z_score =
-          Math.abs(numericValue);
-      }
-
-      return updated;
-    });
-  };
-
-
-  // ==========================================================
-  // ASK ML MODEL
-  // ==========================================================
-
-  const checkTrade = async () => {
-    setLoading(true);
-
-    setResult(null);
-
-    try {
-      console.log(
-        "Sending prediction values:",
-        values
-      );
-
-      const response = await fetch(
-        `${API_URL}/predict`,
-        {
-          method: "POST",
-
-          headers: {
-            "Content-Type": "application/json",
-          },
-
-          body: JSON.stringify(values),
-        }
-      );
-
-      const data = await response.json();
-
-      console.log(
-        "Prediction API response:",
-        data
-      );
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail
-            ? JSON.stringify(data.detail)
-            : "Prediction request failed"
-        );
-      }
-
-      setResult(data);
-
-    } catch (error) {
-      console.error(
-        "Prediction error:",
-        error
-      );
-
-      setResult({
-        error: error.message,
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_URL}/health`, { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error("API unavailable");
+        return response.json();
+      })
+      .then((health) => {
+        setApiState("online");
+        setModelLoaded(Boolean(health.model_loaded));
+      })
+      .catch((error) => {
+        if (error.name !== "AbortError") setApiState("offline");
       });
-
-    } finally {
-      setLoading(false);
-    }
-  };
-
-
-  // ==========================================================
-  // CREATE DEMO BACKTEST DATA
-  // ==========================================================
-
-  const createBacktestData = () => {
-
-    /*
-      IMPORTANT:
-
-      This is only a temporary demo dataset.
-
-      Later we will replace this with real
-      historical Asset A / Asset B prices.
-    */
-
-    const periods = 30;
-
-    const assetA = [];
-
-    const assetB = [];
-
-    const signals = [];
-
-
-    for (let i = 0; i < periods; i++) {
-
-      /*
-        Small variation around the current
-        input values.
-      */
-
-      const variation =
-        Math.sin(i * 0.7) * 0.001;
-
-
-      const aReturn =
-        values.asset_a_return_1d
-        + variation;
-
-
-      const bReturn =
-        values.asset_b_return_1d
-        - variation;
-
-
-      assetA.push(aReturn);
-
-      assetB.push(bReturn);
-
-
-      /*
-        Use current position as the base signal.
-
-        -1 = short pair
-         0 = no position
-         1 = long pair
-      */
-
-      let signal = values.position;
-
-
-      /*
-        Create a few position changes so
-        turnover and trading costs can be tested.
-      */
-
-      if (i === 5) {
-        signal = 1;
-      }
-
-      if (i === 12) {
-        signal = 0;
-      }
-
-      if (i === 18) {
-        signal = -1;
-      }
-
-      if (i === 25) {
-        signal = 0;
-      }
-
-
-      signals.push(signal);
-    }
-
-
-    return {
-      asset_a_returns: assetA,
-
-      asset_b_returns: assetB,
-
-      signals: signals,
-
-      fee_bps: 5,
-
-      slippage_bps: 1,
-
-      half_spread_bps: 1,
-    };
-  };
-
-
-  // ==========================================================
-  // RUN BACKTEST
-  // ==========================================================
+    return () => controller.abort();
+  }, []);
 
   const runBacktest = async () => {
-
     setBacktestLoading(true);
-
     setBacktest(null);
-
-
     try {
-
-      const backtestData =
-        createBacktestData();
-
-
-      console.log(
-        "Sending backtest data:",
-        backtestData
-      );
-
-
-      const response = await fetch(
-        `${API_URL}/backtest`,
-        {
-          method: "POST",
-
-          headers: {
-            "Content-Type": "application/json",
-          },
-
-          body: JSON.stringify(
-            backtestData
-          ),
-        }
-      );
-
-
-      const data =
-        await response.json();
-
-
-      console.log(
-        "Backtest API response:",
-        data
-      );
-
-
-      if (!response.ok) {
-
-        throw new Error(
-          data.detail
-            ? JSON.stringify(data.detail)
-            : "Backtest request failed"
-        );
-      }
-
-
-      if (data.status !== "success") {
-
-        throw new Error(
-          data.message ||
-          "Backtest failed"
-        );
-      }
-
-
+      const response = await fetch(`${API_URL}/multi-pair-backtest`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+      const data = await response.json();
+      if (!response.ok || data.status !== "success") throw new Error(data.detail || data.message || "Backtest failed");
       setBacktest(data);
-
-
     } catch (error) {
-
-      console.error(
-        "Backtest error:",
-        error
-      );
-
-
-      setBacktest({
-        error: error.message,
-      });
-
-
+      setBacktest({ error: error.message });
     } finally {
-
       setBacktestLoading(false);
     }
   };
 
+  const runPrediction = async () => {
+    setPredictionLoading(true);
+    setPrediction(null);
+    try {
+      const response = await fetch(`${API_URL}/predict`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(features) });
+      const data = await response.json();
+      if (!response.ok || data.status !== "success") throw new Error(data.detail || data.message || "Prediction failed");
+      setPrediction(data);
+    } catch (error) {
+      setPrediction({ error: error.message });
+    } finally {
+      setPredictionLoading(false);
+    }
+  };
 
-  // ==========================================================
-  // CONFIDENCE
-  // ==========================================================
+  const runExecution = async () => {
+    setExecutionLoading(true);
+    setExecutionError("");
+    setFill(null);
+    try {
+      const response = await fetch(`${API_URL}/execution/simulate-market-order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: "XYZ",
+          side: order.side,
+          quantity: Number(order.quantity),
+          submitted_ns: 1_500_000,
+          latency_ns: Number(order.latency_ns),
+          fee_bps: Number(order.fee_bps),
+          max_quote_age_ns: 1_000_000,
+          quotes: sampleQuotes,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Execution replay failed");
+      setFill(data);
+    } catch (error) {
+      setExecutionError(error.message);
+    } finally {
+      setExecutionLoading(false);
+    }
+  };
 
-  const confidence =
-    result &&
-    result.confidence !== undefined
-      ? Number(result.confidence)
-      : null;
-
-
-  // ==========================================================
-  // THRESHOLD
-  // ==========================================================
-
-  const threshold =
-    result &&
-    result.confidence_threshold !== undefined
-      ? Number(result.confidence_threshold)
-      : null;
-
-
-  // ==========================================================
-  // BACKTEST METRICS
-  // ==========================================================
-
-  const metrics =
-    backtest &&
-    backtest.metrics
-      ? backtest.metrics
-      : null;
-
+  const metrics = backtest?.metrics;
+  const selectedPairs = [...(backtest?.oos_2023?.selected_pairs || []), ...(backtest?.oos_2024?.selected_pairs || [])];
 
   return (
-    <main className="app">
-
-      {/* =====================================================
-          HEADER
-      ====================================================== */}
-
-      <header className="hero">
-
-        <h1>
-          QuantForge ML
-        </h1>
-
-        <p>
-          ML-Powered Pairs Trading Signal Engine
-        </p>
-
-      </header>
-
-
-      {/* =====================================================
-          MARKET INPUTS
-      ====================================================== */}
-
-      <section className="card">
-
-        <h2>
-          Market Inputs
-        </h2>
-
-
-        <div className="grid">
-
-          {Object.entries(values).map(
-            ([name, value]) => (
-
-              <label key={name}>
-
-                {name
-                  .replaceAll("_", " ")
-                  .replace(/\b\w/g, (letter) =>
-                    letter.toUpperCase()
-                  )}
-
-
-                <input
-                  type="number"
-                  name={name}
-                  value={value}
-                  step="0.001"
-                  onChange={changeValue}
-                />
-
-              </label>
-            )
-          )}
-
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand-lockup">
+          <div className="brand-mark">Q<span>F</span></div>
+          <div><strong>QuantForge</strong><small>RESEARCH TERMINAL</small></div>
         </div>
-
-
-        {/* ML BUTTON */}
-
-        <button
-          onClick={checkTrade}
-          disabled={loading}
-        >
-
-          {loading
-            ? "Analyzing..."
-            : "Ask ML Model"}
-
-        </button>
-
-
-        {/* BACKTEST BUTTON */}
-
-        <button
-          onClick={runBacktest}
-          disabled={backtestLoading}
-          style={{
-            marginLeft: "10px",
-          }}
-        >
-
-          {backtestLoading
-            ? "Running Backtest..."
-            : "Run Backtest"}
-
-        </button>
-
-      </section>
-
-
-      {/* =====================================================
-          ML RESULT
-      ====================================================== */}
-
-      {result && (
-
-        <section className="card result">
-
-          {result.error ? (
-
-            <div>
-
-              <h2>
-                Prediction Error
-              </h2>
-
-              <p className="error">
-                {result.error}
-              </p>
-
-            </div>
-
-          ) : (
-
-            <div>
-
-              <h2>
-                ML Decision
-              </h2>
-
-
-              {/* CONFIDENCE */}
-
-              <p>
-
-                <strong>
-                  Probability of good trade:
-                </strong>{" "}
-
-                {confidence !== null &&
-                Number.isFinite(confidence)
-
-                  ? `${(
-                      confidence * 100
-                    ).toFixed(2)}%`
-
-                  : "N/A"}
-
-              </p>
-
-
-              {/* DECISION */}
-
-              <p>
-
-                <strong>
-                  Decision:
-                </strong>{" "}
-
-                {result.trade_signal
-                  ? result.trade_signal
-
-                  : confidence !== null &&
-                    threshold !== null &&
-                    confidence >= threshold
-
-                  ? "TRADE"
-
-                  : "SKIP THIS TRADE"}
-
-              </p>
-
-
-              {/* PREDICTION */}
-
-              <p>
-
-                <strong>
-                  Prediction:
-                </strong>{" "}
-
-                {result.prediction !==
-                undefined
-
-                  ? result.prediction
-
-                  : "N/A"}
-
-              </p>
-
-
-              {/* THRESHOLD */}
-
-              <p>
-
-                <strong>
-                  Required threshold:
-                </strong>{" "}
-
-                {threshold !== null &&
-                Number.isFinite(threshold)
-
-                  ? `${(
-                      threshold * 100
-                    ).toFixed(2)}%`
-
-                  : "N/A"}
-
-              </p>
-
-
-              {/* STATUS */}
-
-              <p>
-
-                <strong>
-                  Model status:
-                </strong>{" "}
-
-                {result.status ||
-                  "unknown"}
-
-              </p>
-
-
-              {/* EXPLANATION */}
-
-              <p className="message">
-
-                {result.trade_signal ===
-                "TRADE"
-
-                  ? "The ML model indicates that this setup meets the confidence threshold."
-
-                  : "The ML model indicates that this setup does not meet the confidence threshold."}
-
-              </p>
-
-            </div>
-          )}
-
-        </section>
-      )}
-
-
-      {/* =====================================================
-          BACKTEST RESULT
-      ====================================================== */}
-
-      <section className="card">
-
-        <h2>
-          Backtest Performance
-        </h2>
-
-
-        {backtest?.error && (
-
-          <p className="error">
-            {backtest.error}
-          </p>
-
-        )}
-
-
-        {!backtest && (
-
-          <p>
-            Click "Run Backtest" to calculate
-            performance using the backend.
-          </p>
-
-        )}
-
-
-        {metrics && (
-
-          <div className="metrics">
-
-
-            {/* TOTAL RETURN */}
-
-            <div>
-
-              <h3>
-                Total Return
-              </h3>
-
-              <p>
-
-                {Number(
-                  metrics.total_return_percent
-                ).toFixed(2)}
-                %
-
-              </p>
-
-            </div>
-
-
-            {/* SHARPE */}
-
-            <div>
-
-              <h3>
-                Sharpe Ratio
-              </h3>
-
-              <p>
-
-                {Number(
-                  metrics.sharpe_ratio
-                ).toFixed(2)}
-
-              </p>
-
-            </div>
-
-
-            {/* DRAWDOWN */}
-
-            <div>
-
-              <h3>
-                Maximum Drawdown
-              </h3>
-
-              <p>
-
-                {Number(
-                  metrics.maximum_drawdown_percent
-                ).toFixed(2)}
-                %
-
-              </p>
-
-            </div>
-
-
-            {/* TURNOVER */}
-
-            <div>
-
-              <h3>
-                Turnover
-              </h3>
-
-              <p>
-
-                {Number(
-                  metrics.turnover
-                ).toFixed(2)}
-
-              </p>
-
-            </div>
-
-
-            {/* NUMBER OF TRADES */}
-
-            <div>
-
-              <h3>
-                Number of Trades
-              </h3>
-
-              <p>
-
-                {metrics.number_of_trades}
-
-              </p>
-
-            </div>
-
-
-            {/* FEES */}
-
-            <div>
-
-              <h3>
-                Trading Fee
-              </h3>
-
-              <p>
-
-                {metrics.fee_bps} bps
-
-              </p>
-
-            </div>
-
-
+        <div className="nav-caption">WORKSPACE</div>
+        <nav className="main-nav" aria-label="Research sections">
+          {views.map((item, index) => (
+            <button className={`nav-item ${view === item ? "active" : ""}`} key={item} onClick={() => setView(item)}>
+              <span className="nav-index">0{index + 1}</span><span>{item}</span>
+              {view === item && <span className="nav-caret">›</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-spacer" />
+        <div className="sidebar-note">
+          <div className="note-dot" />
+          <div><strong>Research mode</strong><span>Local sandbox · no orders sent</span></div>
+        </div>
+        <div className="sidebar-footer">QUANTFORGE <span>v0.2</span></div>
+      </aside>
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="breadcrumb">Research <span>/</span> {view}</div>
+          <div className="topbar-right">
+            <span className={`connection-pill ${apiState}`}><i />{apiState === "checking" ? "Connecting" : apiState === "online" ? "API connected" : "API offline"}</span>
+            <div className="avatar">Q</div>
           </div>
+        </header>
 
+        {view === "Overview" && (
+          <div className="page-content">
+            <section className="page-heading">
+              <div><div className="eyebrow">SYSTEMATIC STRATEGY RESEARCH</div><h1>Research overview</h1><p>Evaluate market-neutral ideas with costs, risk, and chronological out-of-sample windows.</p></div>
+              <div className="heading-tag"><span className="tag-dot" />DAILY-BAR STUDY</div>
+            </section>
+
+            <section className="hero-panel">
+              <div className="hero-copy"><div className="hero-kicker">WALK-FORWARD WORKFLOW <span>01 — 02</span></div><h2>Test the signal.<br /><em>Respect the data.</em></h2><p>Pair selection uses earlier training data. Performance is reported on the following 2023 and 2024 windows.</p><button className="primary-button" onClick={runBacktest} disabled={backtestLoading}>{backtestLoading ? "Running study…" : "Run walk-forward study"}<span>↗</span></button></div>
+              <div className="hero-graphic" aria-hidden="true"><div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" /><div className="orbit-center">QF</div><div className="graphic-label label-a">TRAIN <b>2020—23</b></div><div className="graphic-label label-b">TEST <b>2023—24</b></div></div>
+            </section>
+
+            <section className="section-heading"><div><div className="eyebrow">PORTFOLIO SNAPSHOT</div><h2>Out-of-sample performance</h2></div><span className="section-meta">Costs included · 8 bps assumption</span></section>
+            {backtest?.error && <div className="error-banner">Study failed: {backtest.error}</div>}
+            <div className="metrics-grid">
+              <MetricCard label="Total return" value={metrics ? `${displayNumber(metrics.total_return_percent)}%` : "—"} detail="Combined OOS windows" tone="mint" />
+              <MetricCard label="Annualized Sharpe" value={metrics ? displayNumber(metrics.sharpe_ratio) : "—"} detail="252 bars / year" />
+              <MetricCard label="Maximum drawdown" value={metrics ? `${displayNumber(metrics.maximum_drawdown_percent)}%` : "—"} detail="Peak-to-trough" tone="rose" />
+              <MetricCard label="Trades" value={metrics ? metrics.number_of_trades : "—"} detail={metrics ? `${metrics.positive_oos_years}/${metrics.oos_years} positive OOS years` : "No run loaded"} />
+            </div>
+
+            <section className="content-grid">
+              <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">CUMULATIVE PERFORMANCE</div><h3>Out-of-sample equity</h3></div><span className="small-badge">NET OF COSTS</span></div><EquityChart values={backtest?.equity_curve} /></article>
+              <article className="panel methodology-panel"><div className="eyebrow">RESEARCH CONTROLS</div><h3>What this run means</h3><ul className="control-list"><li><span className="check">✓</span><div><b>Chronological selection</b><small>Pairs ranked on training windows</small></div></li><li><span className="check">✓</span><div><b>Delayed positions</b><small>Signal timing shifted before returns</small></div></li><li><span className="check">✓</span><div><b>Trading costs</b><small>Turnover charged at configured basis points</small></div></li></ul><div className="method-foot">Daily market data · Research simulation only</div></article>
+            </section>
+
+            <section className="panel windows-panel"><div className="panel-heading"><div><div className="eyebrow">VALIDATION WINDOWS</div><h3>Training and holdout results</h3></div><span className="section-meta">Selection period precedes each test</span></div><div className="window-table"><div className="window-row table-head"><span>Window</span><span>Training data</span><span>Selected pairs</span><span>Return</span><span>Sharpe</span></div>{["2023", "2024"].map((year) => { const result = backtest?.[`oos_${year}`]; return <div className="window-row" key={year}><span className="year-cell">OOS {year}</span><span>{year === "2023" ? "2020 — 2022" : "2020 — 2023"}</span><span className="pair-list">{result?.selected_pairs?.join(", ") || (backtest ? "—" : "Run study")}</span><span className="return-cell">{result ? `${displayNumber(result.return)}%` : "—"}</span><span>{result ? displayNumber(result.sharpe) : "—"}</span></div>; })}</div><div className="window-foot">{selectedPairs.length ? `${new Set(selectedPairs).size} distinct pairs selected across both windows` : "Results appear here after the walk-forward study completes."}</div></section>
+
+            <div className="research-disclaimer"><span>i</span><p><b>Research disclaimer.</b> The included prices are daily bars. These results are not HFT results and do not establish live trading performance.</p></div>
+          </div>
         )}
 
-      </section>
+        {view === "Signal lab" && (
+          <div className="page-content">
+            <section className="page-heading"><div><div className="eyebrow">MODEL INTERROGATION</div><h1>Signal lab</h1><p>Inspect the stored classifier response against a manually supplied feature snapshot.</p></div><div className={`heading-tag ${modelLoaded ? "" : "muted"}`}><span className="tag-dot" />{modelLoaded ? "MODEL LOADED" : "MODEL UNAVAILABLE"}</div></section>
+            <div className="content-grid signal-layout">
+              <section className="panel"><div className="panel-heading"><div><div className="eyebrow">FEATURE SNAPSHOT</div><h3>Market inputs</h3></div><span className="section-meta">11 model features</span></div><div className="feature-grid">{Object.entries(features).map(([name, value]) => <label className="field" key={name}><span>{name.replaceAll("_", " ")}</span><input type="number" step="any" value={value} onChange={(event) => { const numeric = Number(event.target.value); setFeatures((previous) => ({ ...previous, [name]: numeric, ...(name === "z_score" ? { absolute_z_score: Math.abs(numeric) } : {}) })); }} /></label>)}</div><button className="primary-button" onClick={runPrediction} disabled={predictionLoading || apiState !== "online"}>{predictionLoading ? "Scoring…" : "Score feature snapshot"}<span>↗</span></button></section>
+              <aside className="panel signal-result"><div className="eyebrow">MODEL OUTPUT</div><h3>{prediction?.error ? "Request failed" : prediction ? "Prediction received" : "Waiting for input"}</h3>{prediction?.error ? <p className="error-text">{prediction.error}</p> : prediction ? <><div className="confidence-value">{displayNumber(Number(prediction.confidence) * 100)}<small>%</small></div><div className="confidence-track"><span style={{ width: `${Math.max(0, Math.min(100, Number(prediction.confidence) * 100))}%` }} /></div><div className="decision-line"><span>Classifier output</span><b>{prediction.trade_signal || "—"}</b></div><div className="decision-line"><span>Configured threshold</span><b>{displayNumber(Number(prediction.confidence_threshold) * 100)}%</b></div></> : <p>Submit the feature values to query the local model.</p>}<div className="research-disclaimer compact"><span>!</span><p>The model is a research artifact. A classifier response is not a validated trading recommendation.</p></div></aside>
+            </div>
+          </div>
+        )}
 
+        {view === "Execution research" && (
+          <div className="page-content">
+            <section className="page-heading"><div><div className="eyebrow">MICROSTRUCTURE SANDBOX</div><h1>Execution research</h1><p>Replay a marketable order against synthetic Level-1 quotes and inspect basic fill constraints.</p></div><div className="heading-tag"><span className="tag-dot" />NO LIVE ORDERS</div></section>
+            <div className="content-grid execution-layout">
+              <section className="panel"><div className="panel-heading"><div><div className="eyebrow">ORDER PARAMETERS</div><h3>Marketable order replay</h3></div><span className="small-badge">SYNTHETIC BOOK</span></div><div className="order-form"><label className="field"><span>Side</span><select value={order.side} onChange={(event) => setOrder({ ...order, side: event.target.value })}><option value="buy">Buy</option><option value="sell">Sell</option></select></label><label className="field"><span>Quantity</span><input type="number" min="0.001" step="0.1" value={order.quantity} onChange={(event) => setOrder({ ...order, quantity: event.target.value })} /></label><label className="field"><span>Decision-to-exchange latency (ns)</span><input type="number" min="0" step="100000" value={order.latency_ns} onChange={(event) => setOrder({ ...order, latency_ns: event.target.value })} /></label><label className="field"><span>Fee (bps)</span><input type="number" min="0" step="0.1" value={order.fee_bps} onChange={(event) => setOrder({ ...order, fee_bps: event.target.value })} /></label></div><button className="primary-button" onClick={runExecution} disabled={executionLoading || apiState !== "online"}>{executionLoading ? "Replaying…" : "Simulate order"}<span>↗</span></button>{executionError && <p className="error-text">{executionError}</p>}</section>
+              <section className="panel fill-panel"><div className="eyebrow">SIMULATED FILL</div><h3>{fill ? fill.status.replace("_", " ") : "No replay yet"}</h3>{fill ? <><div className="fill-price">{fill.fill_price == null ? "—" : `$${displayNumber(fill.fill_price, 4)}`}</div><div className="decision-line"><span>Filled / requested</span><b>{displayNumber(fill.filled_quantity, 3)} / {displayNumber(fill.requested_quantity, 3)}</b></div><div className="decision-line"><span>Fee</span><b>${displayNumber(fill.fee, 4)}</b></div><div className="decision-line"><span>Quote age at arrival</span><b>{fill.quote_timestamp_ns == null ? "—" : `${(fill.arrival_ns - fill.quote_timestamp_ns).toLocaleString()} ns`}</b></div></> : <p>Run the example to see top-of-book price, displayed-size cap, quote age, and fee.</p>}</section>
+            </div>
+            <section className="panel assumptions-panel"><div className="eyebrow">SIMULATOR ASSUMPTIONS</div><div className="assumption-grid"><div><b>What is included</b><p>Best bid/ask crossing, configured fixed latency, quote-age rejection, displayed top-level size, and explicit fees.</p></div><div><b>What is not included</b><p>Queue position, depth sweeping, hidden liquidity, market impact, cancellations, jitter, and venue-specific matching rules.</p></div><div><b>Data status</b><p>This screen uses a synthetic quote fixture. Replace it with licensed sequenced event data before drawing market conclusions.</p></div></div></section>
+          </div>
+        )}
 
-      {/* =====================================================
-          EQUITY CURVE
-      ====================================================== */}
-
-      <section className="card">
-
-        <h2>
-          QuantForge Strategy Equity Curve
-        </h2>
-
-
-        <img
-          src="/equity_curve.png"
-          alt="QuantForge strategy equity curve"
-          style={{
-            width: "100%",
-            maxWidth: "900px",
-            display: "block",
-            margin: "20px auto",
-            borderRadius: "12px",
-          }}
-        />
-
-      </section>
-
-
-      {/* =====================================================
-          PROJECT STATUS
-      ====================================================== */}
-
-      <section className="card">
-
-        <h2>
-          System Status
-        </h2>
-
-        <p>
-          API:{" "}
-          <strong>
-            {API_URL}
-          </strong>
-        </p>
-
-        <p>
-          ML Prediction:{" "}
-          <strong>
-            {result
-              ? "Connected"
-              : "Waiting"}
-          </strong>
-        </p>
-
-        <p>
-          Backtest Engine:{" "}
-          <strong>
-            {backtest
-              ? "Connected"
-              : "Waiting"}
-          </strong>
-        </p>
-
-      </section>
-
-    </main>
+        <footer className="page-footer"><span>QUANTFORGE RESEARCH</span><span>Historical simulation · No brokerage connection</span></footer>
+      </main>
+    </div>
   );
 }
 

@@ -28,7 +28,11 @@ from quantforge.research.multi_pair import (
 # PROJECT PATHS
 # ============================================================
 
-PROJECT_FOLDER = Path(__file__).resolve().parents[3]
+# Render installs the package into site-packages, so paths relative to
+# ``__file__`` would point inside the virtualenv rather than the repository.
+# The service starts from the repository root, which keeps model assets beside
+# the installed package in both local and hosted runs.
+PROJECT_FOLDER = Path.cwd().resolve()
 
 MODEL_FILE = (
     PROJECT_FOLDER

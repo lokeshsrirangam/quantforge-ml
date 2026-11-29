@@ -20,7 +20,9 @@ import numpy as np
 import pandas as pd
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# Data files are deployed with the project root, while the Python package may
+# be imported from site-packages on hosts such as Render.
+PROJECT_ROOT = Path.cwd().resolve()
 DATA_DIR = PROJECT_ROOT / "data" / "processed" / "multi_pair"
 
 

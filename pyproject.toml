@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-server = ["fastapi[standard]>=0.115", "xgboost>=2.1"]
+server = ["fastapi[standard]>=0.115", "scikit-learn>=1.5", "xgboost>=2.1"]
 ml = ["scikit-learn>=1.5", "xgboost>=2.1"]
 data = ["yfinance>=1.0"]
 dev = ["pytest>=8.0"]
